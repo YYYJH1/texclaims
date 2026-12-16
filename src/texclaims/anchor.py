@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .document import NUMBER_GROUP, NUMBER_RE, Document, percent_suffix
+from .document import NUMBER_GROUP, Document, percent_suffix
 from .errors import LedgerError
 from .ledger import Anchor
 
@@ -147,19 +147,26 @@ _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
 def _near_matches(anchor: Anchor, doc: Document, path: str) -> list[AnchorMatch]:
     context_re = re.compile(_flex_escape(anchor.context or ""), re.MULTILINE)
     matches: list[AnchorMatch] = []
+    limit = 0
     for m in context_re.finditer(doc.masked):
         # Search from the start of the context to the end of its paragraph, so
         # a context that merely precedes the number still anchors it.
         # Masked comments or labels are not blank lines in the manuscript.
-        para = _PARAGRAPH_BREAK.search(doc.raw, m.end())
-        limit = para.start() if para else len(doc.masked)
-        tokens = list(NUMBER_RE.finditer(doc.scan_masked, m.start(), limit))
-        if len(tokens) < anchor.occurrence:
+        if m.end() > limit:
+            para = _PARAGRAPH_BREAK.search(doc.raw, m.end())
+            limit = para.start() if para else len(doc.raw)
+        count = 0
+        for tok in doc.number_tokens(m.start(), limit):
+            if tok.start() < m.start():
+                continue
+            count += 1
+            if count == anchor.occurrence:
+                break
+        else:
             raise LedgerError(
                 f"context matched at line {doc.line_of(m.start())} but its paragraph "
-                f"holds {len(tokens)} number token(s), occurrence {anchor.occurrence} "
+                f"holds {count} number token(s), occurrence {anchor.occurrence} "
                 "requested", path)
-        tok = tokens[anchor.occurrence - 1]
         hits = (NumberHit(group=1, text=tok.group(0), span=tok.span(0)),)
         # The span is the token alone, not the whole context: an exemption
         # covers what it anchors, and a context that merely precedes the

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "texclaims"
 dynamic = ["version"]
-description = "Deterministic audit of the numbers in your LaTeX manuscript against the experiment artifacts that produced them."
+description = "Check numbers in LaTeX and Markdown against JSON or CSV results."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

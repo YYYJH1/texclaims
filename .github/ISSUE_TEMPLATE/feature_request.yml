@@ -1,10 +1,10 @@
 name: Feature request
-description: Something texclaims should catch and does not
+description: Suggest an improvement to texclaims
 body:
   - type: textarea
     id: passes
     attributes:
-      label: What gets through the gate today
+      label: Current behaviour
       description: >-
         The manuscript text and the artifact field, and the verdict texclaims
         currently returns for them.
@@ -13,8 +13,8 @@ body:
   - type: textarea
     id: expected
     attributes:
-      label: What it should have returned
-      description: Which of PASS, FAIL, MISS or UNMAPPED, and on what grounds.
+      label: Expected behaviour
+      description: Describe the result you expected and why.
     validations:
       required: true
   - type: textarea

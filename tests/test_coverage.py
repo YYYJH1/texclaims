@@ -166,9 +166,9 @@ An average cache hit rate of 94.2\% was observed.
     state = _scan(path)
 
     doc = state.document("paper.tex")
-    (span,) = state.claimed_spans["paper.tex"]
-    assert doc.raw[span[0]:span[1]] == "94.2"
-    assert doc.raw[span[0]:span[1] + 2] == r"94.2\%"  # scan token is strictly longer
+    ((start, (end, _)),) = state.claimed_spans["paper.tex"].items()
+    assert doc.raw[start:end] == "94.2"
+    assert doc.raw[start:end + 2] == r"94.2\%"  # scan token is strictly longer
 
     assert [r.status for r in _named(state, "hit-rate")] == [PASS]
     assert _unmapped(state) == []
@@ -204,6 +204,36 @@ def test_region_start_and_end_anchors_bound_the_scan(project):
     assert len(records) == 1
     assert records[0].claimed == "7.7"
     assert records[0].line == 8
+
+
+def test_overlapping_regions_report_each_occurrence_once(project):
+    path = _build(
+        project, "Start.\nMean 10.25 ms.\nMore.\nOther mean 10.25 ms.\nEnd.\n",
+        [], scan={"regions": [
+            {"file": "paper.tex", "start": "More."},
+            {"file": "paper.tex", "start": "Start.", "end": "End."},
+        ]},
+    )
+    assert [(r.line, r.claimed) for r in _unmapped(_scan(path))] == [
+        (2, "10.25"), (4, "10.25"),
+    ]
+
+
+@pytest.mark.parametrize("bounds", [{"start": "Latency 10."}, {"end": "25 ms."}])
+def test_region_boundary_keeps_the_whole_number(project, bounds):
+    path = _build(project, "Latency 10.25 ms.\n", [], **_regions(**bounds))
+    assert _tokens(_scan(path)) == ["10.25"]
+
+
+def test_number_crossing_two_disjoint_regions_is_reported_once(project):
+    path = _build(
+        project, "Latency 123456 ms.\n", [],
+        scan={"regions": [
+            {"file": "paper.tex", "end": "3456 ms."},
+            {"file": "paper.tex", "start": "Latency 1234"},
+        ]},
+    )
+    assert _tokens(_scan(path)) == ["123456"]
 
 
 def test_unclaimed_numbers_outside_the_region_are_ignored(project):

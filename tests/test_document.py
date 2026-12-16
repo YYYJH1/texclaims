@@ -167,6 +167,12 @@ def test_structural_macro_arguments_are_masked(make_doc):
         assert hidden in doc.raw
 
 
+@pytest.mark.parametrize("include", [r"\subimport{2025/}{03}", r"\input 04.tex", r"\subfile{02}"])
+def test_section_filenames_are_not_results(make_doc, include):
+    doc = make_doc("paper.tex", include + "\nValue 12.\n")
+    assert tokens(doc.scan_masked) == ["12"]
+
+
 def test_includegraphics_optional_argument_is_masked(make_doc):
     doc = make_doc(
         "paper.tex",
@@ -217,14 +223,15 @@ def test_line_of_maps_offsets_around_newlines(make_doc):
 def test_scan_mask_hides_typesetting_dimensions(make_doc):
     doc = make_doc(
         "paper.tex",
-        "A rule of 12pt with width=0.5 and 7 cm margins; accuracy 94.2\\%.\n",
+        "\\begin{axis}[ylabel={model width=128}, width=5cm, scale=\n0.5]\n"
+        "\\end{axis}\n"
+        "A measurement of 12pt and 7 cm; accuracy 94.2\\%.\n",
     )
-    # Only "width=0.5" sits where LaTeX takes a dimension. A bare "12pt" or
-    # "7 cm" in prose could be a measurement, so the scan still surfaces them
-    # and the author waives them once with an exemption.
-    assert tokens(doc.masked) == ["12", "0.5", "7", "94.2\\%"]
-    assert tokens(doc.scan_masked) == ["12", "7", "94.2\\%"]
-    assert "width=0.5" in doc.masked and "width=0.5" not in doc.scan_masked
+    # Layout keys are hidden. Numbers in the axis label and prose stay visible.
+    assert tokens(doc.masked) == ["128", "5", "0.5", "12", "7", "94.2\\%"]
+    assert tokens(doc.scan_masked) == ["128", "12", "7", "94.2\\%"]
+    assert len(doc.scan_masked) == len(doc.raw)
+    assert doc.scan_masked.count("\n") == doc.raw.count("\n")
 
 
 def test_markdown_keeps_percent_and_is_not_comment_masked(make_doc):
@@ -244,6 +251,14 @@ def test_snippet_collapses_whitespace_around_the_span(make_doc):
     doc = make_doc("paper.tex", "Latency drops\n   from 4.87 ms\n   to 3.21 ms.\n")
     start = doc.raw.index("4.87")
     assert doc.snippet(start, start + 4, radius=12) == "ops from 4.87 ms to 3."
+
+
+def test_token_at_finds_the_start_of_a_long_grouped_number(make_doc):
+    number = "12" + r"{,}345" * 10
+    doc = make_doc("paper.tex", f"Total {number} samples.\n")
+    token = doc.token_at(doc.raw.index(number) + len(number) - 1)
+    assert token is not None
+    assert token.group() == number
 
 
 def test_unreadable_document_raises_ledger_error_with_path(make_doc, project):

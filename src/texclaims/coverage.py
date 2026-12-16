@@ -12,7 +12,7 @@ import re
 
 from .anchor import _flex_escape
 from .audit import CheckState, run_check
-from .document import NUMBER_RE, Document, percent_suffix
+from .document import Document, percent_suffix
 from .errors import LedgerError
 from .ledger import Ledger, ScanRegion
 from .report import UNMAPPED, Record, Report
@@ -46,45 +46,64 @@ def _region_bounds(doc: Document, region: ScanRegion) -> tuple[int, int]:
 
 
 def _covered(doc: Document, token_span: tuple[int, int],
-             claimed: set[tuple[int, int]]) -> bool:
-    if token_span in claimed:
-        return True
+             claimed: dict[int, tuple[int, str]]) -> bool:
+    start, end = token_span
+    occurrence = claimed.get(start)
+    if occurrence is None:
+        return False
     # A claim may capture "94.2" while the scan token is "94.2\%".  Only that
     # exact remainder counts: a claim capturing "88" must not vouch for the
     # token "88.9", whose decimals would then never be audited.
-    for start, end in claimed:
-        if start == token_span[0] and end <= token_span[1]:
-            if percent_suffix(doc.raw[end:token_span[1]]):
-                return True
-    return False
+    claimed_end, _ = occurrence
+    return claimed_end <= end and percent_suffix(doc.raw[claimed_end:end])
+
+
+def _merge_regions(bounds: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(bounds):
+        if merged and start <= merged[-1][1]:
+            first, last = merged[-1]
+            merged[-1] = (first, max(last, end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def run_scan(ledger: Ledger, report: Report | None = None) -> CheckState:
     state = run_check(ledger, report)
+    bounds: dict[str, list[tuple[int, int]]] = {}
     for region in ledger.scan_regions:
         doc = state.document(region.file)
-        start, end = _region_bounds(doc, region)
-        claimed = state.claimed_spans.get(region.file, set())
-        for tok in NUMBER_RE.finditer(doc.scan_masked, start, end):
-            if _covered(doc, tok.span(0), claimed):
-                continue
-            state.report.add(Record(
-                status=UNMAPPED, name="-", file=region.file,
-                line=doc.line_of(tok.start()), claimed=tok.group(0),
-                note=doc.snippet(tok.start(), tok.end()),
-            ))
+        bounds.setdefault(region.file, []).append(_region_bounds(doc, region))
+    for filename, regions in bounds.items():
+        doc = state.document(filename)
+        claimed = state.claimed_spans.get(filename, {})
+        last_start = -1
+        for start, end in _merge_regions(regions):
+            for tok in doc.number_tokens(start, end):
+                # A long token may intersect two even disjoint regions.
+                if tok.start() <= last_start:
+                    continue
+                last_start = tok.start()
+                if _covered(doc, tok.span(0), claimed):
+                    continue
+                line, column = doc.location(tok.start())
+                state.report.add(Record(
+                    status=UNMAPPED, name="-", file=filename,
+                    line=line, column=column, claimed=tok.group(0),
+                    note=doc.snippet(tok.start(), tok.end()),
+                ))
     for name in ledger.unlisted_includes:
         state.report.warn(
             f"the manuscript pulls in {name!r}, which is not in 'documents'; "
             "nothing in it is audited")
-    if not ledger.scan_regions:
+    if not bounds:
         state.report.warn("no scan regions declared; coverage scan had nothing to do")
     else:
         # A multi-file paper is the normal case, and a document nobody scans is
         # a silent hole: the run goes green while a whole section is unaudited.
-        scanned = {r.file for r in ledger.scan_regions}
         for doc in ledger.documents:
-            if doc not in scanned:
+            if doc not in bounds:
                 state.report.warn(
                     f"{doc} has no scan region; nothing in it is checked for coverage")
     return state

@@ -233,6 +233,19 @@ def test_dimension_keyword_needs_a_word_boundary(project):
     assert _unmapped(run_scan(load_ledger(path))) == ["999"]
 
 
+def test_prose_assignments_are_reported_as_unmapped(project, capsys):
+    path = _ledger(
+        project, r"Accuracy is 94.2 units. The model uses $width=128$, scale=0.8,"
+                 " height=16 and depth=24.",
+        [_claim(anchor={"template": "Accuracy is {num} units"})],
+    )
+    assert main(["scan", "--strict", "--json", "--ledger", str(path)]) == 1
+    records = json.loads(capsys.readouterr().out)["records"]
+    assert [record["claimed"] for record in records if record["status"] == "UNMAPPED"] == [
+        "128", "0.8", "16", "24",
+    ]
+
+
 def test_prose_measurement_with_a_glued_unit_is_scanned(project):
     path = _ledger(project, "Accuracy is 94.2\\% with a 9.9mm antenna.",
                    [_claim(anchor={"template": r"is {num}\%"})])
@@ -253,12 +266,36 @@ def test_two_option_citation_is_masked(project):
     assert _unmapped(run_scan(load_ledger(path))) == []
 
 
-def test_integers_beyond_float_precision_compare_exactly(project):
-    path = _ledger(project, "The count is 9007199254740992 items.",
-                   [_claim(anchor={"template": "count is {num} items"})],
-                   artifacts={"results/summary.json": {"value": 9007199254740993}})
-    (record,) = [r for r in run_check(load_ledger(path)).report.records]
+@pytest.mark.parametrize("written, expected", [
+    ("9007199254740992", 9007199254740993),
+    ("9007199254740992.0", 9007199254740993),
+    ("9.007199254740992e15", 9007199254740993),
+    ("1.000000000000000000000000000000e30", 10 ** 30 + 1),
+])
+@pytest.mark.parametrize("tolerances", [{}, {"abs_tol": 0}])
+def test_integers_beyond_float_precision_compare_exactly(project, written, expected, tolerances):
+    path = _ledger(project, f"The count is {written} items.",
+                   [_claim(anchor={"template": "count is {num} items"}, **tolerances)],
+                   artifacts={"results/summary.json": {"value": expected}})
+    (record,) = run_check(load_ledger(path)).report.records
     assert record.status == "FAIL"
+    assert f"expected={expected} " in record.render()
+    assert record.note.startswith("|claimed - expected| = 1")
+    paper = path.parent / "paper.tex"
+    paper.write_text(paper.read_text().replace(written, f"{expected}.0"), encoding="utf-8")
+    (record,) = run_check(load_ledger(path)).report.records
+    assert record.status == "PASS"
+
+
+def test_fractional_mismatch_below_the_large_integer_boundary_is_still_visible(project):
+    path = _ledger(
+        project, "The count is 9007199254740991.1 items.",
+        [_claim(anchor={"template": "count is {num} items"})],
+        artifacts={"results/summary.json": {"value": 9007199254740991}},
+    )
+    (record,) = run_check(load_ledger(path)).report.records
+    assert record.status == "FAIL"
+    assert "= 0.1 exceeds" in record.note
 
 
 def test_overflowing_tolerance_cannot_pass(project):
@@ -984,6 +1021,89 @@ def test_generate_reports_an_oversized_integer_without_an_internal_error(project
     assert "macro 'Huge' value is out of the auditable range" in err
     assert "INTERNAL ERROR" not in err
     assert not (path.parent / "numbers.tex").exists()
+
+
+def test_generate_keeps_large_integers_and_integral_scales_exact(project):
+    count = 9007199254740993
+    path = _ledger(
+        project, "Accuracy is 94.2 units.",
+        [_claim(anchor={"template": "is {num} units"})],
+        artifacts={"results/summary.json": {"value": 94.2, "count": count}},
+        emit={"output": "numbers.tex", "macros": [
+            {"name": "Count", "value": "summary:.count", "format": "d"},
+            {"name": "ScaledCount", "value": "summary:.count", "format": "d", "scale": count},
+        ]},
+    )
+    assert main(["generate", "--ledger", str(path)]) == 0
+    output = path.parent / "numbers.tex"
+    rendered = output.read_text(encoding="utf-8")
+    assert rf"\newcommand{{\Count}}{{{count}}}" in rendered
+    assert rf"\newcommand{{\ScaledCount}}{{{count * count}}}" in rendered
+    assert main(["generate", "--check", "--ledger", str(path)]) == 0
+    output.write_text(rendered.replace(rf"\Count}}{{{count}}}", rf"\Count}}{{{count - 1}}}"),
+                      encoding="utf-8")
+    assert main(["generate", "--check", "--ledger", str(path)]) == 1
+
+
+@pytest.mark.parametrize("lexeme", ["9007199254740993.0", "9.007199254740993e15"])
+@pytest.mark.parametrize("filename,content,selector", [
+    ("count.json", '{{"count": {lexeme}}}\n', ".count"),
+    ("count.csv", "count\n{lexeme}\n", "[0].count"),
+])
+def test_artifact_written_as_decimal_preserves_large_count(
+    project, capsys, filename, content, selector, lexeme,
+):
+    count = 9007199254740993
+    path = _ledger(
+        project, f"The count is {count - 1} items.",
+        [_claim(anchor={"template": "count is {num} items"}, value=f"summary:{selector}")],
+        sources={"summary": filename}, artifacts={filename: content.format(lexeme=lexeme)},
+        emit={"output": "numbers.tex", "macros": [
+            {"name": "Count", "value": f"summary:{selector}", "format": "d"},
+        ]},
+    )
+    assert main(["check", "--json", "--ledger", str(path)]) == 1
+    (record,) = json.loads(capsys.readouterr().out)["records"]
+    assert record["expected"] == count
+    (path.parent / "paper.tex").write_text(TEX % f"The count is {count} items.", encoding="utf-8")
+    assert main(["generate", "--ledger", str(path)]) == 0
+    assert rf"\newcommand{{\Count}}{{{count}}}" in (path.parent / "numbers.tex").read_text()
+
+
+def test_exemption_does_not_count_a_number_crossing_its_end(project):
+    path = _ledger(
+        project, "Accuracy is 94.2 units. Protocol 5. Mean 10.25 ms.",
+        [_claim(anchor={"template": "Accuracy is {num} units"})],
+        exemptions=[{
+            "name": "protocol", "file": "paper.tex", "expect": 1,
+            "anchor": {"template": "Protocol {num}. Mean 10"},
+            "reason": "Fixed protocol identifier.",
+        }],
+    )
+    state = run_scan(load_ledger(path))
+    assert state.report.waived == {"protocol": 1}
+    assert _unmapped(state) == ["10.25"]
+
+
+def test_near_context_does_not_count_a_suffix_of_a_grouped_number(project):
+    path = _ledger(
+        project, "The total was 50{,}000 records.",
+        [_claim(anchor={"near": {"context": "000 records"}})],
+    )
+    with pytest.raises(LedgerError, match="holds 0 number token"):
+        run_check(load_ledger(path))
+
+
+@pytest.mark.parametrize("field", ["abs_tol", "rel_tol"])
+def test_negative_tolerance_is_reported_as_configuration_error(project, capsys, field):
+    path = _ledger(
+        project, "Accuracy is 94.2 units.",
+        [_claim(anchor={"template": "Accuracy is {num} units"}, **{field: -0.01})],
+    )
+    assert main(["check", "--json", "--ledger", str(path)]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["verdict"] == "CONFIG_ERROR"
+    assert f"field {field!r} must be non-negative" in payload["error"]["message"]
 
 
 # --- JSON diagnostics keep configuration errors auditable through a pipe -----

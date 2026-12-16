@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from .artifact import validate_selector
-from .document import mask_comments
+from .document import included_files
 from .errors import LedgerError
 
 SCHEMA_VERSION = 1
@@ -48,36 +48,6 @@ _StrictLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicate_keys)
 
 
-_INPUT_RE = re.compile(
-    r"(?<!\\)\\(?:input|include|subfile|subfileinclude|includestandalone)"
-    r"(?![a-zA-Z])\*?\s*(?:\[[^\]\n]*\]\s*)?"
-    r"(?:\{([^{}\n]+)\}|([^\s{}\\*\[\]]+))")
-_IMPORT_RE = re.compile(
-    r"(?<!\\)\\(?:import|subimport|inputfrom|subinputfrom|includefrom|subincludefrom)"
-    r"(?![a-zA-Z])\*?\s*\{([^{}\n]+)\}\s*\{([^{}\n]+)\}")
-
-
-def _included_files(path: Path) -> set[str]:
-    """Names a manuscript pulls in with single- or two-argument include commands.
-
-    Read from the comment-masked text: a commented-out ``% \\input{old}`` and
-    an ``\\input`` quoted inside a verbatim block are both ordinary, and
-    rejecting a ledger over either would just make the tool unusable.
-    """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return set()
-    text = mask_comments(text)
-    included = {(m.group(1) or m.group(2)).strip()
-                for m in _INPUT_RE.finditer(text)}
-    # Import commands take a directory and a filename. Checking the directory
-    # alone only warns, letting a real unlisted section pass the strict gate.
-    included.update(m.group(1).strip().rstrip("/") + "/" + m.group(2).strip()
-                    for m in _IMPORT_RE.finditer(text))
-    return included
-
-
 def _resolve_inside(root: Path, rel: str, path: str) -> Path:
     """Resolve a ledger-relative path, refusing to leave the ledger's tree.
 
@@ -93,6 +63,64 @@ def _resolve_inside(root: Path, rel: str, path: str) -> Path:
     except ValueError:
         raise LedgerError(f"path escapes the ledger directory: {rel}", path) from None
     return target
+
+
+@dataclass
+class Sections:
+    extra: list[str]
+    unlisted: list[str]
+    missing: list[str]
+
+
+def _resolve_include(root: Path, parent: Path, name: str, output: Path | None) -> Path | None:
+    """Try the project root, then the including file's directory."""
+    if not name or Path(name).is_absolute() or "\x00" in name:
+        return None
+    for base in dict.fromkeys((root, parent)):
+        for candidate in (name, name + ".tex"):
+            target = (base / candidate).resolve()
+            if target.is_relative_to(root) and (target == output or target.is_file()):
+                return target
+    return None
+
+
+def document_paths(root: Path, documents: list[str]) -> list[Path]:
+    seen_docs: dict[Path, str] = {}
+    for doc in documents:
+        resolved = _resolve_inside(root, doc, "ledger.documents")
+        if not resolved.is_file():
+            raise LedgerError(f"document not found: {doc}", "ledger.documents")
+        if resolved in seen_docs:  # two spellings of one file would split state
+            raise LedgerError(
+                f"documents {seen_docs[resolved]!r} and {doc!r} are the same file",
+                "ledger.documents")
+        seen_docs[resolved] = doc
+    return list(seen_docs)
+
+
+def discover_documents(root: Path, paths: list[Path], *, recursive: bool = True,
+                       output: Path | None = None) -> Sections:
+    """Walk local section files once, skipping any configured macro output."""
+    queue = paths.copy()
+    seen = set(queue)
+    extra: list[str] = []
+    unlisted: set[str] = set()
+    missing: set[str] = set()
+    for path in queue:
+        for name in sorted(included_files(path)):
+            target = _resolve_include(root, path.parent, name, output)
+            if target is None:
+                unlisted.add(name)
+            elif target == output or target in seen:
+                continue
+            elif recursive and target.suffix.lower() == ".tex":
+                seen.add(target)
+                queue.append(target)
+                extra.append(target.relative_to(root).as_posix())
+            else:
+                unlisted.add(name)
+                missing.add(name)
+    return Sections(extra, sorted(unlisted), sorted(missing))
 
 
 def resolve_output(ledger: "Ledger", target: str) -> Path:
@@ -139,7 +167,10 @@ class ValueRef:
         if source not in sources:
             known = ", ".join(sorted(sources))
             raise LedgerError(f"unknown source {source!r} (registered: {known})", path)
-        validate_selector(selector)
+        try:
+            validate_selector(selector)
+        except LedgerError as exc:
+            raise LedgerError(str(exc), path) from exc
         return ValueRef(source=source, selector=selector, raw=raw)
 
 
@@ -154,10 +185,10 @@ class Anchor:
 
 @dataclass(frozen=True)
 class Transform:
-    scale: float = 1.0
+    scale: int | float = 1.0
     negate: bool = False
     absolute: bool = False
-    offset: float = 0.0
+    offset: int | float = 0.0
 
     def apply(self, value: int | float) -> int | float:
         if (self.scale == 1 and not self.negate and not self.absolute
@@ -215,7 +246,7 @@ class EmitMacro:
     name: str
     value: ValueRef
     format: str
-    scale: float
+    scale: int | float
 
 
 @dataclass(frozen=True)
@@ -267,15 +298,23 @@ def _need_str(node: dict, key: str, path: str) -> str:
     return val
 
 
-def _opt_number(node: dict, key: str, path: str) -> float | None:
+def _opt_number(
+    node: dict, key: str, path: str, *, nonnegative: bool = False
+) -> int | float | None:
     if key not in node:
         return None
     val = node[key]
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise LedgerError(f"field {key!r} must be a number", path)
-    if not math.isfinite(float(val)):
+    try:
+        finite = math.isfinite(val)
+    except OverflowError:
+        finite = False
+    if not finite:
         raise LedgerError(f"field {key!r} must be a finite number, got {val}", path)
-    return float(val)
+    if nonnegative and val < 0:
+        raise LedgerError(f"field {key!r} must be non-negative, got {val}", path)
+    return val
 
 
 def _need_expect(node: dict, path: str) -> int:
@@ -342,7 +381,7 @@ _CLAIM_KEYS = {"name", "file", "anchor", "expect", "value", "groups",
 _EXEMPTION_KEYS = {"name", "file", "anchor", "expect", "reason"}
 
 
-def load_ledger(ledger_path: Path) -> Ledger:
+def load_ledger(ledger_path: Path, *, discover: bool = False) -> Ledger:
     try:
         raw_text = ledger_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -371,46 +410,7 @@ def load_ledger(ledger_path: Path) -> Ledger:
     if not isinstance(documents, list) or not documents or \
             not all(isinstance(d, str) and d.strip() for d in documents):
         raise LedgerError("'documents' must be a non-empty list of file paths", "ledger")
-    seen_docs: dict[Path, str] = {}
-    included: set[str] = set()
-    for doc in documents:
-        resolved = _resolve_inside(root, doc, "ledger.documents")
-        if not resolved.is_file():
-            raise LedgerError(f"document not found: {doc}", "ledger.documents")
-        if resolved in seen_docs:  # two spellings of one file would split state
-            raise LedgerError(
-                f"documents {seen_docs[resolved]!r} and {doc!r} are the same file",
-                "ledger.documents")
-        seen_docs[resolved] = doc
-        included.update(_included_files(resolved))
-
-    # \input/\include are not followed, so a file the manuscript pulls in but
-    # the ledger never lists is audited by nobody.  This is a warning, not an
-    # error: the name may be a package, a macro, a file outside the project, or
-    # the emitted macro file itself, and refusing to run over any of those
-    # would cost far more than the partial coverage it is meant to flag.
-    listed = set(documents) | {d.rsplit(".tex", 1)[0] for d in documents}
-    emit_name = ""
-    if isinstance(top.get("emit"), dict):
-        raw_out = top["emit"].get("output")
-        if isinstance(raw_out, str):  # the file texclaims writes is its own
-            emit_name = raw_out.rsplit(".tex", 1)[0]
-            listed |= {raw_out, emit_name}
-    listed |= {d.lstrip("./") for d in listed} | {f"./{d}" for d in listed}
-    unlisted = sorted(n for n in included if n not in listed and n.lstrip("./") not in listed)
-    # A name that resolves to a real .tex inside the project is a section you
-    # forgot; anything else is a package, a macro-built path, or a file that is
-    # simply not here, and refusing to run over those helps nobody.
-    missing_sections = []
-    for name in unlisted:
-        for candidate in (name, f"{name}.tex"):
-            try:
-                target = _resolve_inside(root, candidate, "ledger.documents")
-            except LedgerError:
-                continue
-            if target.is_file():
-                missing_sections.append(name)
-                break
+    paths = document_paths(root, documents)
 
     sources_node = _need_mapping(top["sources"], "ledger.sources")
     if not sources_node:
@@ -502,8 +502,8 @@ def load_ledger(ledger_path: Path) -> Ledger:
             expect=_need_expect(merged, path),
             value=value, groups=groups,
             transform=_parse_transform(merged.get("transform"), f"{path}.transform"),
-            abs_tol=_opt_number(merged, "abs_tol", path),
-            rel_tol=_opt_number(merged, "rel_tol", path),
+            abs_tol=_opt_number(merged, "abs_tol", path, nonnegative=True),
+            rel_tol=_opt_number(merged, "rel_tol", path, nonnegative=True),
             optional=bool(merged.get("optional", False)),
         ))
 
@@ -544,6 +544,7 @@ def load_ledger(ledger_path: Path) -> Ledger:
             scan_regions.append(ScanRegion(file=file, start=start, end=end))
 
     emit: Emit | None = None
+    emit_target = None
     if "emit" in top:
         emit_node = _need_mapping(top["emit"], "ledger.emit")
         _check_keys(emit_node, {"output", "macros"}, {"output", "macros"}, "ledger.emit")
@@ -600,9 +601,12 @@ def load_ledger(ledger_path: Path) -> Ledger:
                 raise LedgerError(f"pinned artifact not found: {rel}", path)
             sha256_pins[rel] = digest
 
+    sections = discover_documents(root, paths, recursive=discover, output=emit_target)
+    scan_regions.extend(ScanRegion(name, None, None) for name in sections.extra)
     return Ledger(
-        root=root, path=ledger_path.resolve(), documents=list(documents),
-        unlisted_includes=unlisted, missing_sections=missing_sections, sources=sources, patterns=patterns,
+        root=root, path=ledger_path.resolve(), documents=documents + sections.extra,
+        unlisted_includes=sections.unlisted, missing_sections=sections.missing,
+        sources=sources, patterns=patterns,
         claims=claims, exemptions=exemptions, scan_regions=scan_regions,
         emit=emit, sha256_pins=sha256_pins, used_patterns=used_patterns,
     )

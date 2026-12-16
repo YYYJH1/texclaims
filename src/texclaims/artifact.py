@@ -18,13 +18,14 @@ value reference must be a scalar number.
 from __future__ import annotations
 
 import csv
-import io
 import json
 import math
 import re
 import statistics
+from collections import Counter
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from .errors import LedgerError
 
@@ -60,9 +61,20 @@ _FUNCS = {
 }
 
 
+def _parse_float(text: str) -> int | float:
+    value = float(text)
+    if math.isfinite(value) and abs(value) >= 2 ** 53:
+        # Some writers emit whole counts in decimal or exponent notation.
+        # Recover the integer from the text before the float loses digits.
+        exact = Decimal(text)
+        if exact == exact.to_integral_value():
+            return int(exact)
+    return value
+
+
 def _coerce(cell: str) -> Any:
     text = cell.strip()
-    for cast in (int, float):
+    for cast in (int, _parse_float):
         try:
             return cast(text)
         except ValueError:
@@ -70,32 +82,18 @@ def _coerce(cell: str) -> Any:
     return cell
 
 
-def load_artifact(path: Path, ledger_path: str) -> Any:
+def _load_csv(stream: TextIO, ledger_path: str) -> list[dict]:
+    reader = csv.DictReader(stream, strict=True)
+    rows = []
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise LedgerError(f"cannot read artifact: {exc}", path=ledger_path) from exc
-    if path.suffix.lower() == ".csv":
-        text = text.lstrip("\ufeff")  # Excel and pandas write a BOM
-        out = []
-        # splitlines() would turn a quoted "12\n34" cell into numeric 1234.
-        # Strict quoting also refuses a truncated final quoted field.
-        reader = csv.DictReader(io.StringIO(text), strict=True)
-        try:
-            header = reader.fieldnames
-        except csv.Error as exc:
-            raise LedgerError(f"malformed CSV: {exc}", ledger_path) from exc
+        header = reader.fieldnames
         if not header:  # an empty file is not a zero-row table
             raise LedgerError("CSV has no header row", ledger_path)
-        duplicates = sorted({h for h in header if header.count(h) > 1})
+        duplicates = sorted(name for name, count in Counter(header).items() if count > 1)
         if duplicates:  # DictReader keeps only the last; a named column could vanish
             raise LedgerError(
                 f"CSV header repeats column(s) {duplicates}", ledger_path)
-        try:
-            rows = list(reader)
-        except csv.Error as exc:
-            raise LedgerError(f"malformed CSV: {exc}", ledger_path) from exc
-        for lineno, row in enumerate(rows, start=2):
+        for lineno, row in enumerate(reader, start=2):
             if None in row:  # DictReader stores surplus fields under its restkey
                 raise LedgerError(
                     f"CSV row {lineno} has {len(row[None])} extra field(s) beyond "
@@ -104,8 +102,22 @@ def load_artifact(path: Path, ledger_path: str) -> Any:
             if missing:  # a truncated artifact must not audit as if it were whole
                 raise LedgerError(
                     f"CSV row {lineno} is missing column(s) {missing}", ledger_path)
-            out.append({k: _coerce(v) for k, v in row.items()})
-        return out
+            rows.append({k: _coerce(v) for k, v in row.items()})
+    except csv.Error as exc:
+        raise LedgerError(f"malformed CSV: {exc}", ledger_path) from exc
+    return rows
+
+
+def load_artifact(path: Path, ledger_path: str) -> Any:
+    try:
+        if path.suffix.lower() == ".csv":
+            # Keep quoted multiline fields intact and accept a leading BOM.
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                return _load_csv(stream, ledger_path)
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LedgerError(f"cannot read artifact: {exc}", path=ledger_path) from exc
+
     def _no_dupes(pairs):
         seen: dict = {}
         for k, v in pairs:
@@ -117,7 +129,7 @@ def load_artifact(path: Path, ledger_path: str) -> Any:
         return seen
 
     try:
-        return json.loads(text, object_pairs_hook=_no_dupes)
+        return json.loads(text, object_pairs_hook=_no_dupes, parse_float=_parse_float)
     except json.JSONDecodeError as exc:
         raise LedgerError(f"artifact is not valid JSON: {exc}", path=ledger_path) from exc
     except RecursionError as exc:

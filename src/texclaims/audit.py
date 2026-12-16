@@ -18,7 +18,7 @@ from typing import Any
 from .anchor import find_anchor_matches
 from .artifact import load_artifact, select
 from .compare import check_value
-from .document import NUMBER_RE, Document, parse_number
+from .document import Document, parse_number, percent_suffix
 from .errors import LedgerError
 from .ledger import Claim, Exemption, Ledger, ValueRef
 from .report import FAIL, MISS, PASS, Record, Report
@@ -32,8 +32,8 @@ class CheckState:
     report: Report
     documents: dict[str, Document] = field(default_factory=dict)
     artifacts: dict[str, Any] = field(default_factory=dict)
-    claimed_spans: dict[str, set[Span]] = field(default_factory=dict)
-    span_owner: dict[tuple[str, int], str] = field(default_factory=dict)
+    # Per file, map each number's start offset to its end offset and owner.
+    claimed_spans: dict[str, dict[int, tuple[int, str]]] = field(default_factory=dict)
 
     def document(self, rel_name: str) -> Document:
         if rel_name not in self.documents:
@@ -53,21 +53,20 @@ class CheckState:
             raise LedgerError(f"[{ref.raw}] {exc}", path=owner) from exc
 
     def owner_of(self, rel_name: str, span: Span) -> str:
-        return self.span_owner.get((rel_name, span[0]), "another entry")
+        return self.claimed_spans[rel_name][span[0]][1]
 
-    def try_claim_span(self, rel_name: str, span: Span, owner: str = "") -> bool:
+    def try_claim_span(self, rel_name: str, span: Span, owner: str) -> bool:
         """Register ownership of one number occurrence.
 
         Ownership is keyed on where the number *starts*: a claim capturing
         "12.7" and an exemption tokenising "12.7\\%" are the same occurrence,
         and only one entry may own it.
         """
-        spans = self.claimed_spans.setdefault(rel_name, set())
-        if any(existing[0] == span[0] for existing in spans):
+        start, end = span
+        spans = self.claimed_spans.setdefault(rel_name, {})
+        if start in spans:
             return False
-        spans.add(span)
-        if owner:
-            self.span_owner[(rel_name, span[0])] = owner
+        spans[start] = (end, owner)
         return True
 
 
@@ -99,15 +98,16 @@ def _check_claim(state: CheckState, claim: Claim) -> None:
             ))
         return
     if len(matches) != claim.expect:
+        line, column = doc.location(matches[0].span[0])
         state.report.add(Record(
             status=FAIL, name=claim.name, file=claim.file,
-            line=doc.line_of(matches[0].span[0]),
+            line=line, column=column,
             note=f"anchor matched {len(matches)} time(s), expect {claim.expect}",
         ))
         return
 
     # Resolve expectations once per claim.
-    expected: dict[int, float] = {}
+    expected: dict[int, int | float] = {}
     if claim.value is not None:
         expected[1] = claim.transform.apply(state.resolve(claim.value, path))
     else:
@@ -116,12 +116,12 @@ def _check_claim(state: CheckState, claim: Claim) -> None:
 
     for match in matches:
         for hit in match.numbers:
-            line = doc.line_of(hit.span[0])
+            line, column = doc.location(hit.span[0])
             label = f"{claim.name}#g{hit.group}" if claim.groups else claim.name
             if not state.try_claim_span(claim.file, hit.span, claim.name):
                 state.report.add(Record(
                     status=FAIL, name=label, file=claim.file, line=line,
-                    claimed=hit.text,
+                    column=column, claimed=hit.text,
                     note="this number occurrence is already claimed by "
                          f"{state.owner_of(claim.file, hit.span)!r}",
                 ))
@@ -129,12 +129,15 @@ def _check_claim(state: CheckState, claim: Claim) -> None:
             target = expected[hit.group if claim.groups else 1]
             claimed = parse_number(hit.text)
             verdict = check_value(claimed, target, claim.abs_tol, claim.rel_tol)
+            note = ""
+            if not verdict.ok:
+                diff = str(verdict.diff) if isinstance(verdict.diff, int) else f"{verdict.diff:.6g}"
+                note = f"|claimed - expected| = {diff} exceeds {verdict.note} tolerance"
             state.report.add(Record(
                 status=PASS if verdict.ok else FAIL, name=label,
-                file=claim.file, line=line, claimed=hit.text,
+                file=claim.file, line=line, column=column, claimed=hit.text,
                 expected=target, tolerance=verdict.tolerance,
-                note="" if verdict.ok else
-                f"|claimed - expected| = {verdict.diff:.6g} exceeds {verdict.note} tolerance",
+                note=note,
             ))
 
 
@@ -143,8 +146,10 @@ def _check_exemption(state: CheckState, exemption: Exemption) -> None:
     path = f"exemption '{exemption.name}'"
     matches = find_anchor_matches(exemption.anchor, doc, [], path)
     if len(matches) != exemption.expect:
+        line, column = doc.location(matches[0].span[0]) if matches else (None, None)
         state.report.add(Record(
             status=FAIL, name=exemption.name, file=exemption.file,
+            line=line, column=column,
             note=f"exemption anchor matched {len(matches)} time(s), expect {exemption.expect}",
         ))
         return
@@ -152,11 +157,17 @@ def _check_exemption(state: CheckState, exemption: Exemption) -> None:
         # An exemption covers every number token inside its anchor occurrence,
         # tokenised on the same view the coverage scan uses: on `masked` a
         # number glued to a control word could never be waived at all.
-        for tok in NUMBER_RE.finditer(doc.scan_masked, match.span[0], match.span[1]):
+        start, end = match.span
+        for tok in doc.number_tokens(start, end):
+            # A percent suffix may sit outside the anchor, as it can for a
+            # claim. Every other part of the number must fall inside it.
+            if tok.start() < start or not percent_suffix(doc.raw[end:tok.end()]):
+                continue
             if not state.try_claim_span(exemption.file, tok.span(0), exemption.name):
+                line, column = doc.location(tok.start())
                 state.report.add(Record(
                     status=FAIL, name=exemption.name, file=exemption.file,
-                    line=doc.line_of(tok.start()), claimed=tok.group(0),
+                    line=line, column=column, claimed=tok.group(0),
                     note="this number occurrence is already claimed by "
                          f"{state.owner_of(exemption.file, tok.span(0))!r}",
                 ))

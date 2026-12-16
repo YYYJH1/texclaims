@@ -1,5 +1,4 @@
-# The sdist carries a runnable test suite: the tests need their fixtures and
-# the demo project, and a half-shipped suite fails for downstream packagers.
+# Include the files needed to run the tests from the source distribution.
 include LICENSE README.md README.zh-CN.md CITATION.cff
 include CHANGELOG.md CONTRIBUTING.md SECURITY.md
 include .github/workflows/ci.yml
@@ -8,4 +7,3 @@ recursive-include tests *.py
 recursive-include examples *
 recursive-include skills *.md
 recursive-include docs *.md
-prune assets

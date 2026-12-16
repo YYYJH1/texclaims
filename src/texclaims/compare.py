@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 
 from .document import ParsedNumber, normalize_number
 
@@ -29,31 +30,29 @@ _MAX_DECIMALS = 300
 _EXACT_INT_LIMIT = 2 ** 53  # beyond this, float cannot tell neighbours apart
 
 
-def _exact_mismatch(claimed: ParsedNumber, expected: int | float) -> "Verdict | None":
-    """Compare huge integers exactly, where float equality is a lie.
-
-    9007199254740992 and 9007199254740993 are the same float, so a
-    float-only comparison certifies a number the artifact does not hold.
-    """
-    if claimed.decimals != 0 or abs(expected) < _EXACT_INT_LIMIT:
-        return None
-    if not isinstance(expected, int):
-        return None  # a float this large has already lost the exact value
+def _integer_difference(claimed: ParsedNumber, expected: int) -> int | Decimal:
+    """Keep the source integer exact when the printed token uses decimals."""
+    text = normalize_number(claimed.token)
     try:
-        claimed_int = int(normalize_number(claimed.token))
+        return abs(int(text) - expected)
     except ValueError:
-        return None
-    expected_int = int(expected)
-    if claimed_int == expected_int:
-        return Verdict(True, 0.0, 0.0, "exact-integer")
-    return Verdict(False, abs(claimed_int - expected_int), 0.0,
-                   "integers beyond float precision differ exactly")
+        pass
+    if claimed.value == 0.0 and claimed.decimals > _MAX_DECIMALS:
+        # Keep the existing float range for an underflowing token. Aligning
+        # its decimal exponent with the integer could otherwise need an
+        # unbounded working precision.
+        return abs(expected)
+    printed = Decimal(text)
+    target = Decimal(expected)
+    with localcontext() as context:
+        context.prec = max(printed.adjusted(), target.adjusted()) + max(claimed.decimals, 0) + 2
+        return (printed - target).copy_abs()
 
 
 @dataclass(frozen=True)
 class Verdict:
     ok: bool
-    diff: int | float
+    diff: int | float | Decimal
     tolerance: float
     note: str
 
@@ -76,12 +75,14 @@ def check_value(
             return Verdict(False, math.inf, 0.0, "value is not finite")
     except OverflowError:  # an int too large to convert to float
         return Verdict(False, math.inf, 0.0, "value is out of the auditable range")
-    exact = _exact_mismatch(claimed, expected)
-    if exact is not None and abs_tol is None and rel_tol is None:
-        return exact
-    # Explicit tolerances change the allowed difference, not its arithmetic.
-    # Float subtraction would make neighbouring huge integers pass abs_tol=0.
-    diff = exact.diff if exact is not None else abs(claimed.value - expected)
+    if isinstance(expected, int):
+        diff = _integer_difference(claimed, expected)
+        if (isinstance(diff, int) and claimed.decimals == 0
+                and abs(expected) >= _EXACT_INT_LIMIT and abs_tol is None and rel_tol is None):
+            note = "integers beyond float precision differ exactly" if diff else "exact-integer"
+            return Verdict(diff == 0, diff, 0.0, note)
+    else:
+        diff = abs(claimed.value - expected)
     if isinstance(diff, float) and not math.isfinite(diff):
         # Subtracting two finite values can still overflow; a difference the
         # arithmetic cannot represent must not be compared against anything.

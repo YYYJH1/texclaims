@@ -540,7 +540,10 @@ def test_identical_spans_in_different_files_do_not_collide(project):
 
     assert statuses(state) == [PASS, PASS]
     assert [r.file for r in state.report.records] == ["paper.tex", "appendix.tex"]
-    assert state.claimed_spans["paper.tex"] == state.claimed_spans["appendix.tex"]
+    start = body.index("12.7")
+    end = start + len("12.7")
+    assert state.claimed_spans["paper.tex"] == {start: (end, "headline-paper")}
+    assert state.claimed_spans["appendix.tex"] == {start: (end, "headline-appendix")}
     assert state.report.exit_code() == 0
 
 

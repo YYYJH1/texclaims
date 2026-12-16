@@ -172,7 +172,59 @@ def test_version_flag_prints_version(capsys):
     assert capsys.readouterr().out.strip() == f"texclaims {__version__}"
 
 
-# --- --json: the agent-facing contract -------------------------------------
+# --- output formats --------------------------------------------------------
+
+def test_columns_distinguish_identical_values_on_one_line(project, run):
+    ledger = make(project, paper="Header\n数据\t12.7 and 12.7.\n",
+                  claims=[throughput_claim(anchor={"template": "数据 {num}"})],
+                  scan={"regions": [{"file": "paper.tex"}]})
+    args = ("scan", "--ledger", str(ledger))
+    code, out, _ = run(*args, "--json")
+    assert code == 0
+    assert [(r["status"], r["line"], r["column"]) for r in json.loads(out)["records"]] == [
+        ("PASS", 2, 4), ("UNMAPPED", 2, 13)]
+    assert "paper.tex:2:4 claimed=12.7" in run(*args, "--columns")[1]
+    assert "paper.tex:2:13 claimed=12.7" in run(*args, "--columns")[1]
+
+
+@pytest.mark.parametrize("strict,level,expected", [(False, "warning", 0), (True, "error", 1)])
+def test_github_scan_annotations(project, run, monkeypatch, tmp_path, strict, level, expected):
+    ledger = make(project, scan=SCAN)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path.parent))
+    args = ["scan", "--ledger", str(ledger), "--github"]
+    if strict:
+        args.append("--strict")
+    code, out, err = run(*args)
+    assert code == expected
+    column = PAPER.splitlines()[4].index("3.21") + 1
+    assert out.startswith(f"::{level} file={tmp_path.name}/paper.tex,line=5,col={column}::UNMAPPED")
+    assert "3.21" in out and len(out.splitlines()) == 1
+    assert "1 PASS" in err
+
+
+def test_github_escapes_properties_and_messages(project, run, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    name = "a,%2C:b.tex"
+    ledger = project(documents={name: PAPER.replace("12.7", "18.4")},
+                     artifacts={"data.json": SUMMARY},
+                     ledger={"sources": {"summary": "data.json"},
+                             "claims": [throughput_claim(file=name, name="x\n::warning::y%0A")]})
+    code, out, _ = run("check", "--ledger", str(ledger), "--github")
+    assert code == 1
+    assert out.startswith("::error file=a%2C%252C%3Ab.tex,line=4,col=34::FAIL")
+    assert "x%0A::warning::y%250A" in out
+    assert len(out.splitlines()) == 1
+
+
+def test_github_no_invented_locations(project, run, tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    ledger = make(project, paper="No matching number.\n")
+    code, out, _ = run("check", "--ledger", str(ledger), "--github")
+    assert code == 1 and out.startswith("::error file=paper.tex::MISS")
+    ledger.write_text("version: [\n", encoding="utf-8")
+    code, out, err = run("check", "--ledger", str(ledger), "--github")
+    assert code == 2 and out.startswith("::error::CONFIG ERROR")
+    assert len(out.splitlines()) == 1 and not err
 
 def test_json_output_is_parsable_and_reports_ok(project, run):
     ledger = make(project)
@@ -185,7 +237,7 @@ def test_json_output_is_parsable_and_reports_ok(project, run):
         "PASS": 1, "FAIL": 0, "MISS": 0, "UNMAPPED": 0, "WAIVED": 0, "verdict": "OK"
     }
     assert payload["records"] == [{
-        "status": "PASS", "name": "throughput", "file": "paper.tex", "line": 4,
+        "status": "PASS", "name": "throughput", "file": "paper.tex", "line": 4, "column": 34,
         "claimed": "12.7", "expected": 12.73421,
         "tolerance": pytest.approx(0.05, rel=1e-6), "note": "",
     }]
@@ -410,6 +462,18 @@ def test_generate_check_prints_a_diff_for_a_hand_edited_file(project, run, tmp_p
     assert "{99.9}" in emitted.read_text(encoding="utf-8")
 
 
+def test_generate_check_detects_a_missing_final_newline(project, run, tmp_path):
+    ledger = make(project, emit=EMIT)
+    assert run("generate", "--ledger", str(ledger))[0] == 0
+    output = tmp_path / "numbers.tex"
+    edited = output.read_bytes().rstrip(b"\r\n")
+    output.write_bytes(edited)
+    code, out, err = run("generate", "--ledger", str(ledger), "--check")
+    assert code == 1
+    assert "+++ regenerated" in out and "is stale" in err
+    assert output.read_bytes() == edited
+
+
 def test_generate_refuses_to_write_when_a_claim_fails(project, run, tmp_path):
     ledger = make(project, paper=PAPER.replace("12.7", "18.4"), emit=EMIT)
     code, out, err = run("generate", "--ledger", str(ledger))
@@ -445,6 +509,54 @@ def test_generate_check_without_an_emitted_file_is_a_config_error(project, run):
 
 
 # --- init ------------------------------------------------------------------
+
+def test_discover_nested_sections_and_aliases(run, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sec").mkdir()
+    (tmp_path / "main.tex").write_text(
+        "\\include{sec/a}\n\\input{./sec/a.tex}\n% \\input{unused}\n", encoding="utf-8")
+    (tmp_path / "unused.tex").write_text("Ignored 42.\n", encoding="utf-8")
+    (tmp_path / "sec/a.tex").write_text(
+        "\\subimport{more/}{b}\n\\input{main}\n", encoding="utf-8")
+    (tmp_path / "sec/more").mkdir()
+    (tmp_path / "sec/more/b.tex").write_text("Mean 64.\n", encoding="utf-8")
+    assert run("init", "--discover")[0] == 0
+    spec = yaml.safe_load((tmp_path / "claims.yaml").read_text(encoding="utf-8"))
+    files = ["main.tex", "sec/a.tex", "sec/more/b.tex"]
+    assert spec["documents"] == files
+    assert spec["scan"]["regions"] == [{"file": name} for name in files]
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results/summary.json").write_text("{}", encoding="utf-8")
+    code, out, err = run("scan")
+    assert code == 0 and "sec/more/b.tex:1 claimed=64" in out
+    assert "WARN" not in err
+
+
+def test_discover_scan_extends_only_unlisted_sections(project, run, tmp_path):
+    paper = "Ignored 91.\n" + PAPER.split("Mean request")[0] + "\\input{new}\n\\input{numbers}\n"
+    ledger = make(project, paper=paper, scan=SCAN, emit=EMIT)
+    original = ledger.read_bytes()
+    (tmp_path / "new.tex").write_text("Latency 72.\n", encoding="utf-8")
+    (tmp_path / "numbers.tex").write_text("Macro 83.\n", encoding="utf-8")
+    args = ("scan", "--ledger", str(ledger), "--strict")
+    assert run(*args)[0] == 2
+    code, out, err = run(*args, "--discover")
+    assert code == 1 and "new.tex:1 claimed=72" in out
+    assert "1 UNMAPPED" in err and "WARN" not in err
+    assert ledger.read_bytes() == original
+
+
+def test_discover_skips_external_and_unresolved_includes(run, tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    (tmp_path / "outside.tex").write_text("Other 100.\n", encoding="utf-8")
+    (root / "link.tex").symlink_to(tmp_path / "outside.tex")
+    (root / "main.tex").write_text(
+        r"\input{link}\input{../outside}\input{package}", encoding="utf-8")
+    code, _, err = run("init", "--discover")
+    assert code == 0 and "package" in err and "link" in err and "../outside" in err
+    assert yaml.safe_load((root / "claims.yaml").read_text())["documents"] == ["main.tex"]
 
 def test_init_writes_a_loadable_skeleton(run, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

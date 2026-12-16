@@ -1,8 +1,4 @@
-"""The README quotes real output, and this is what keeps that true.
-
-A tool whose argument is "stop hand-copying numbers" should not hand-copy its
-own terminal output into its landing page.
-"""
+"""Run the examples quoted in the documentation and check package metadata."""
 
 from __future__ import annotations
 
@@ -18,162 +14,105 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "examples" / "demo"
-
-_QUICKSTART_RE = re.compile(
-    r"\$ texclaims check --ledger claims\.yaml\n(?P<body>.*?)\n(?P<summary>== .*? ==)\n",
-    re.S,
-)
+PAGES = ["README.md", "README.zh-CN.md"]
+REFERENCE = (ROOT / "docs" / "ledger.md").read_text(encoding="utf-8")
 
 
 def _run(*args: str, cwd: Path = DEMO) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-m", "texclaims.cli", *args],
+        [sys.executable, "-B", "-m", "texclaims.cli", *args],
         cwd=cwd, capture_output=True, text=True,
         env={"PYTHONPATH": str(ROOT / "src"), "PATH": "/usr/bin:/bin"},
     )
 
 
-@pytest.fixture
-def demo_runs(tmp_path):
-    results = {"clean": _run("check", "--ledger", "claims.yaml")}
-    edits = {
-        "headline": ("FastCache improves end-to-end throughput by 12.7",
-                     "FastCache improves end-to-end throughput by 13.7"),
-        "scan": ("All intervals use", "Throughput reached 8123 QPS. All intervals use"),
-    }
-    for name, (old, new) in edits.items():
-        work = tmp_path / name
-        shutil.copytree(DEMO, work)
-        paper = work / "paper.tex"
-        text = paper.read_text(encoding="utf-8")
-        assert text.count(old) == 1
-        paper.write_text(text.replace(old, new), encoding="utf-8")
-        args = ["scan", "--strict"] if name == "scan" else ["check"]
-        results[name] = _run(*args, "--ledger", "claims.yaml", cwd=work)
-    assert {name: r.returncode for name, r in results.items()} == {
-        "clean": 0, "headline": 1, "scan": 1}
-    return results
+def _quoted_output(text, command):
+    block = re.search(r"```console\n\$ " + re.escape(command) + r"\n(.*?)\n```", text, re.S)
+    assert block, f"missing example for {command}"
+    return block.group(1).splitlines()
 
 
-def test_readme_scan_strict_matches_real_output(demo_runs):
-    text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "insert `Throughput reached 8123 QPS. ` immediately" in text
-    assert "before `All intervals use`" in text
-    block = re.search(
-        r"```console\n\$ texclaims scan --ledger claims\.yaml --strict\n(.*?)\n```",
-        text, re.S,
-    )
-    assert block, "the README no longer quotes the strict scan example"
-    result = demo_runs["scan"]
+def _example_ledger(text):
+    block = re.search(r"```yaml\n(version: 1\n.*?)\n```", text, re.S)
+    assert block, "missing ledger example"
+    return block.group(1)
+
+
+@pytest.mark.parametrize("page", PAGES)
+def test_readme_example_checks_both_occurrences(page, tmp_path):
+    text = (ROOT / page).read_text(encoding="utf-8")
+    work = tmp_path / "demo"
+    shutil.copytree(DEMO, work)
+    (work / "minimal.yaml").write_text(_example_ledger(text), encoding="utf-8")
+    args = ("check", "--ledger", "minimal.yaml")
+    clean = _run(*args, cwd=work)
+    assert clean.returncode == 0
+    assert len(clean.stdout.splitlines()) == 2
+
+    paper = work / "paper.tex"
+    original = paper.read_text(encoding="utf-8")
+    phrase = "FastCache improves end-to-end throughput by 12.7"
+    assert original.count(phrase) == 1
+    paper.write_text(original.replace(phrase, phrase.replace("12.7", "13.7")), encoding="utf-8")
+    full = _run("check", cwd=work)
+    minimal = _run(*args, cwd=work)
+    assert full.returncode == minimal.returncode == 1
+    excerpt = minimal.stdout.splitlines()
+    assert excerpt == full.stdout.splitlines()[:2]
+    assert _quoted_output(text, "texclaims check") == excerpt + full.stderr.splitlines()
+
+
+def test_reference_ledger_runs_on_demo(tmp_path):
+    work = tmp_path / "demo"
+    shutil.copytree(DEMO, work)
+    (work / "claims.yaml").write_text(_example_ledger(REFERENCE), encoding="utf-8")
+    scan = _run("scan", "--strict", cwd=work)
+    assert scan.returncode == 0, scan.stderr
+    assert _run("generate", "--check", cwd=work).returncode == 0
+
+
+def test_reference_scan_strict_matches_real_output(tmp_path):
+    work = tmp_path / "demo"
+    shutil.copytree(DEMO, work)
+    paper = work / "paper.tex"
+    original = paper.read_text(encoding="utf-8")
+    insert, before = "Throughput reached 8123 QPS. ", "All intervals use"
+    assert insert in REFERENCE and before in REFERENCE
+    assert original.count(before) == 1
+    paper.write_text(original.replace(before, insert + before), encoding="utf-8")
+    result = _run("scan", "--ledger", "claims.yaml", "--strict", cwd=work)
     assert result.returncode == 1
-    # The README explicitly omits the preceding PASS lines. Everything it
-    # does quote must match the edited manuscript, including line and snippet.
-    produced = [line for line in result.stdout.splitlines()
-                if not line.startswith("PASS ")] + result.stderr.splitlines()
-    assert block.group(1).splitlines() == produced
+    records = [line for line in result.stdout.splitlines() if not line.startswith("PASS ")]
+    quoted = _quoted_output(REFERENCE, "texclaims scan --ledger claims.yaml --strict")
+    assert quoted == records + result.stderr.splitlines()
 
 
-@pytest.mark.parametrize("page", ["README.md", "README.zh-CN.md"])
-def test_readme_headline_failure_matches_real_output(page, demo_runs):
-    """The opening example claims a specific failure. Reproduce it exactly."""
-    result = demo_runs["headline"]
-    assert result.returncode == 1
-
-    readme = (ROOT / page).read_text(encoding="utf-8")
-    hero = readme.split("\n## ", 2)[1]  # the opening example section
-    quoted = [l for l in hero.splitlines()
-              if l.startswith(("PASS ", "FAIL ", "MISS ", "UNMAPPED ", "WARN ", "== "))]
-    assert quoted, "the opening example no longer quotes any output"
-    produced = result.stdout.splitlines() + result.stderr.splitlines()
-    for line in quoted:
-        assert line in produced, f"{page} quotes a line the tool does not print: {line}"
-    exit_code = re.search(r"\$ echo \$\?\n(\d+)", hero)
-    if exit_code:
-        assert int(exit_code.group(1)) == result.returncode
+def test_reference_multifile_regions():
+    block = re.search(r"```yaml\n(documents: .*?\nscan:\n.*?)\n```", REFERENCE, re.S)
+    assert block, "missing multi-file example"
+    example = yaml.safe_load(block.group(1))
+    assert {region["file"] for region in example["scan"]["regions"]} == set(example["documents"])
 
 
-def test_readme_quickstart_matches_real_output():
-    quoted = _QUICKSTART_RE.search((ROOT / "README.md").read_text(encoding="utf-8"))
-    assert quoted, "the README no longer contains a quickstart block to check"
-    result = _run("check", "--ledger", "claims.yaml")
+def test_reference_json_summary_matches_real_output():
+    (summary,) = _quoted_output(REFERENCE, "texclaims check --json | jq -c '.summary'")
+    result = _run("check", "--json")
     assert result.returncode == 0
-    assert quoted.group("body").strip().split("\n") == result.stdout.strip().split("\n")
-    assert quoted.group("summary").strip() == result.stderr.strip()
+    assert json.loads(summary) == json.loads(result.stdout)["summary"]
 
 
-def test_readme_json_summary_matches_real_output():
-    text = (ROOT / "README.md").read_text(encoding="utf-8")
-    block = re.search(
-        r"```console\n\$ texclaims check --json \| jq -c '\.summary'\n(.*?)\n```",
-        text, re.S,
-    )
-    assert block, "the README no longer quotes the compact JSON summary"
-    # jq is an optional way to view the output, not a test dependency. Parsing
-    # the documented JSON also catches a missing or invented summary field.
-    expected = json.loads(block.group(1))
-    result = _run("check", "--ledger", "claims.yaml", "--json")
-    assert result.returncode == 0
-    assert expected == json.loads(result.stdout)["summary"]
-
-
-_COUNT_RE = re.compile(r"pytest\s+#\s*(\d+) tests")
-
-
-@pytest.mark.parametrize("page", ["README.md", "README.zh-CN.md"])
-def test_readme_quotes_only_output_the_tool_produces(page, demo_runs):
-    """Both pages, not just the English one: quoting output the tool does not
-    print is exactly the failure this project exists to catch."""
+@pytest.mark.parametrize("page", PAGES)
+def test_readme_links_to_existing_files(page):
     text = (ROOT / page).read_text(encoding="utf-8")
-    quoted = []
-    for block in re.findall(r"```console\n(.*?)\n```", text, re.S):
-        if block.startswith("$ texclaims check --json | jq -c '.summary'\n"):
-            result = _run("check", "--ledger", "claims.yaml", "--json")
-            assert result.returncode == 0
-            assert json.loads(block.split("\n", 1)[1]) == json.loads(result.stdout)["summary"]
-        else:
-            quoted.extend(line for line in block.splitlines()
-                          if line and not line.startswith("$ "))
-    assert quoted, f"{page} quotes no output at all"
-    produced = {line for result in demo_runs.values()
-                for line in (result.stdout + result.stderr).splitlines()}
-    produced.update(str(result.returncode) for result in demo_runs.values())
-    # Failures need their documented edits, not an exemption from this check.
-    # A fabricated FAIL, MISS or UNMAPPED line must fail just like a stale PASS.
-    for line in quoted:
-        assert line in produced, f"{page} quotes a line the tool does not print: {line}"
+    links = re.findall(r"https://github.com/YYYJH1/texclaims/(?:blob|tree)/main/([^#)]+)", text)
+    assert "docs/ledger.md" in links and "examples/demo" in links
+    for link in links:
+        assert (ROOT / link).exists(), link
 
 
-def test_readme_test_count_matches_the_suite(collected_test_count):
-    """The tool's whole thesis is that a hand-copied number goes stale. Its own
-    README quoted 475 while the suite had grown to 499."""
-    match = _COUNT_RE.search((ROOT / "README.md").read_text(encoding="utf-8"))
-    assert match, "the README no longer states a test count"
-    assert int(match.group(1)) == collected_test_count
-
-
-@pytest.mark.parametrize("page", ["README.md", "README.zh-CN.md"])
-def test_scicoqa_claim_links_to_the_cited_survey(page):
-    text = (ROOT / page).read_text(encoding="utf-8")
-    target = ("https://github.com/YYYJH1/texclaims/blob/main/docs/prior-art.md"
-              "#2-post-hoc-checking--read-the-paper-judge-the-numbers")
-    assert f"[SciCoQA]({target})" in text
-    survey = (ROOT / "docs" / "prior-art.md").read_text(encoding="utf-8")
-    section = survey.split("## 2. Post-hoc checking — read the paper, judge the numbers\n")[1]
-    section = section.split("\n## ", 1)[0]
-    # The README's quantitative comparison must lead to a public, versioned
-    # citation; an unlinked benchmark name cannot substantiate it.
-    assert "[SciCoQA](https://arxiv.org/abs/2601.12910v3)" in section
-
-
-@pytest.mark.parametrize("page", ["README.md", "README.zh-CN.md"])
-def test_readme_skill_install_preserves_the_named_directory(page, tmp_path):
-    text = (ROOT / page).read_text(encoding="utf-8")
-    assert "`skills/texclaims/`" in text
-    assert "`.claude/skills/`" in text
-    target = "https://github.com/YYYJH1/texclaims/blob/main/skills/texclaims/SKILL.md"
-    assert f"({target})" in text
-    # Copying SKILL.md alone loses the named directory that skill discovery
-    # needs. Execute the documented directory copy to keep that layout intact.
+def test_reference_skill_install_preserves_the_named_directory(tmp_path):
+    assert "`skills/texclaims/`" in REFERENCE
+    assert "`.claude/skills/`" in REFERENCE
     installed = tmp_path / ".claude" / "skills" / "texclaims"
     shutil.copytree(ROOT / "skills" / "texclaims", installed)
     assert (installed / "SKILL.md").is_file()

@@ -328,6 +328,7 @@ def test_value_without_source_prefix_fails(project, ref):
 def test_bad_selector_syntax_fails_at_load_time(project):
     err = load_error(build(project, claims=[claim(value="summary:n_seeds")]))
     assert "neither a path nor a known function" in str(err)
+    assert err.path == "ledger.claims[0](improvement).value"
 
 
 def test_group_reference_path_is_reported(project):

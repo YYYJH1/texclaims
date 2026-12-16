@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 def _in_float_range(value: int | float) -> bool:
@@ -47,6 +49,23 @@ WAIVED = "WAIVED"
 _FAILING = (FAIL, MISS, UNMAPPED)
 
 
+def _escape(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def github_annotation(level: str, message: str, file: str | None = None,
+                      line: int | None = None, column: int | None = None) -> str:
+    """Encode a single Actions command, including untrusted manuscript text."""
+    props = ""
+    if file:
+        props = " file=" + _escape(file).replace(":", "%3A").replace(",", "%2C")
+        if line is not None:
+            props += f",line={line}"
+            if column is not None:
+                props += f",col={column}"
+    return f"::{level}{props}::{_escape(message)}"
+
+
 @dataclass(frozen=True)
 class Record:
     status: str
@@ -57,15 +76,18 @@ class Record:
     expected: int | float | None = None
     tolerance: float | None = None
     note: str = ""
+    column: int | None = None
 
-    def render(self) -> str:
+    def render(self, columns: bool = False) -> str:
         loc = self.file if self.line is None else f"{self.file}:{self.line}"
+        if columns and self.column is not None:
+            loc += f":{self.column}"
         parts = [f"{self.status:<8} {self.name} {loc}"]
         if self.claimed is not None:
             parts.append(f"claimed={self.claimed}")
         if self.expected is not None:
-            expected = (f"{self.expected:.10g}" if _in_float_range(self.expected)
-                        else str(self.expected))
+            expected = (str(self.expected) if isinstance(self.expected, int)
+                        else f"{self.expected:.10g}")
             parts.append(f"expected={expected}")
         if self.tolerance is not None:
             parts.append(f"tol={self.tolerance:.3g}")
@@ -110,12 +132,33 @@ class Report:
     def exit_code(self) -> int:
         return 1 if self.failed else 0
 
-    def emit_text(self) -> None:
+    def emit_text(self, columns: bool = False) -> None:
         for record in self.records:
-            print(record.render())
+            print(record.render(columns))
         sys.stdout.flush()  # or the summary on stderr overtakes the records
         for warning in self.warnings:
             print(f"WARN     {warning}", file=sys.stderr)
+        self._emit_summary()
+
+    def emit_github(self, root: Path) -> None:
+        workspace = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
+        paths: dict[str, str | None] = {}
+        for record in self.records:
+            if record.status == PASS:
+                continue
+            level = "warning" if record.status == UNMAPPED and not self.unmapped_is_failure else "error"
+            if record.file not in paths:
+                path = (root / record.file).resolve()
+                paths[record.file] = (path.relative_to(workspace).as_posix()
+                                      if path.is_relative_to(workspace) else None)
+            print(github_annotation(level, record.render(columns=True), paths[record.file],
+                                    record.line, record.column))
+        for warning in self.warnings:
+            print(github_annotation("warning", warning))
+        sys.stdout.flush()
+        self._emit_summary()
+
+    def _emit_summary(self) -> None:
         c = self.counts()
         verdict = "FAIL" if self.failed else "OK"
         print(
@@ -132,6 +175,7 @@ class Report:
                     "name": r.name,
                     "file": r.file,
                     "line": r.line,
+                    "column": r.column,
                     "claimed": r.claimed,
                     "expected": _jsonable(r.expected),
                     "tolerance": _jsonable(r.tolerance),

@@ -49,16 +49,3 @@ def project(tmp_path):
 def demo_ledger():
     """Path to the committed demo ledger (used as a golden end-to-end case)."""
     return DEMO / "claims.yaml"
-
-
-_COLLECTED = {}
-
-
-def pytest_collection_modifyitems(items):
-    """Record the real suite size so the README's own number can be audited."""
-    _COLLECTED["count"] = len(items)
-
-
-@pytest.fixture
-def collected_test_count():
-    return _COLLECTED.get("count")

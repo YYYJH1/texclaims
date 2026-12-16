@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from .errors import LedgerError
@@ -85,16 +87,23 @@ def percent_suffix(text: str) -> bool:
 
 _STRUCT_RE = re.compile(
     r"\\(?:cite[a-zA-Z]*|ref|eqref|pageref|autoref|[cC]ref|label|includegraphics"
-    r"|bibliographystyle|bibliography|input|include|url|begin|end)\*?"
+    r"|bibliographystyle|bibliography|url|begin|end)\*?"
     r"(?:\[[^\]\n]*\]){0,2}\{[^{}\n]*\}"
 )
 _HREF_RE = re.compile(r"\\href\{[^{}\n]*\}")  # mask the URL argument only
 _CONTROL_WORD_RE = re.compile(r"\\[a-zA-Z]+")  # \pm, \approx, \times, \section
-# A brace alone does not identify a dimension: \textbf{9.9mm} is a reported
-# measurement. Only recognised length-taking commands may hide such values;
-# an unfamiliar command leaves its numbers for the author to account for.
-_DIM_RE = re.compile(r"(?<![A-Za-z])(?:width|height|scale|depth)=-?[\d.]+")
-_LENGTH = r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|em|ex|cm|mm|in|bp)\b"
+_DIMENSION_NUMBER = r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)"
+_LENGTH = rf"{_DIMENSION_NUMBER}\s*(?:pt|em|ex|cm|mm|in|bp)\b"
+# Only recognised layout arguments give a key like width its typesetting
+# meaning. Match shallow option lists conservatively and keep braced text
+# values (such as axis labels) out of the search for dimension keys.
+_LAYOUT_OPTIONS_RE = re.compile(
+    r"(?<!\\)(?:\\(?:pgfplotsset|tikzset)\s*\{(?P<settings>(?:[^{}]|\{[^{}]*\})*)\}"
+    r"|\\(?:includegraphics\*?|begin\s*\{(?:tikzpicture|axis|semilog[xy]axis|loglogaxis)\})"
+    r"\s*\[(?P<options>(?:[^[\]{}]|\{[^{}]*\})*)\])")
+_LAYOUT_DIM_RE = re.compile(
+    r"\{[^{}]*\}|(?P<dimension>(?:\A|(?<=,))\s*(?:width|height|scale|depth)\s*=\s*"
+    rf"(?:{_LENGTH}|{_DIMENSION_NUMBER})\s*(?=,|\Z))")
 _GLUE = rf"{_LENGTH}(?:\s+(?:plus|minus)\s+{_LENGTH})*"
 _BRACED_LENGTH = rf"\{{\s*{_LENGTH}\s*\}}"
 _UNIT_RE = re.compile(
@@ -140,6 +149,16 @@ _IF_COMMANDS = {
 def _blank_keep_newlines(match: re.Match[str]) -> str:
     """Blank a span but keep its line structure, for multi-line environments."""
     return "".join(c if c == "\n" else " " for c in match.group(0))
+
+
+def _mask_layout_options(match: re.Match[str]) -> str:
+    group = "settings" if match["settings"] is not None else "options"
+    start, end = match.span(group)
+    options = _LAYOUT_DIM_RE.sub(
+        lambda item: _blank_keep_newlines(item) if item["dimension"] else item[0],
+        match[group],
+    )
+    return match.string[match.start():start] + options + match.string[end:match.end()]
 
 
 def _mask_false_branches(text: str) -> str:
@@ -203,6 +222,33 @@ def mask_comments(text: str) -> str:
     return _mask_false_branches("\n".join(lines))
 
 
+_INPUT_RE = re.compile(
+    r"(?<!\\)\\(?:input|include|subfile|subfileinclude|includestandalone)"
+    r"(?![a-zA-Z])\*?\s*(?:\[[^\]\n]*\]\s*)?"
+    r"(?:\{([^{}\n]+)\}|([^\s{}\\*\[\]]+))")
+_IMPORT_RE = re.compile(
+    r"(?<!\\)\\(?:import|subimport|inputfrom|subinputfrom|includefrom|subincludefrom)"
+    r"(?![a-zA-Z])\*?\s*\{([^{}\n]+)\}\s*\{([^{}\n]+)\}")
+
+
+def included_files(path: Path) -> set[str]:
+    """Read literal include paths outside comments and verbatim blocks."""
+    if path.suffix.lower() not in _TEX_SUFFIXES:
+        return set()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LedgerError(f"cannot read document: {exc}", path=str(path)) from exc
+    text = mask_comments(text)
+    included = {(m.group(1) or m.group(2)).strip()
+                for m in _INPUT_RE.finditer(text)}
+    # Import commands take a directory and a filename. Checking the directory
+    # alone only warns, letting a real unlisted section pass the strict gate.
+    included.update(m.group(1).strip().rstrip("/") + "/" + m.group(2).strip()
+                    for m in _IMPORT_RE.finditer(text))
+    return included
+
+
 class Document:
     """A manuscript file with offset-preserving masked views."""
 
@@ -215,31 +261,60 @@ class Document:
             raise LedgerError(f"cannot read document: {exc}", path=rel_name) from exc
         is_tex = self.path.suffix.lower() in _TEX_SUFFIXES
         if is_tex:
-            masked = mask_comments(self.raw)
-            masked = _STRUCT_RE.sub(_blank, masked)
+            active = mask_comments(self.raw)
+            active = _INPUT_RE.sub(_blank_keep_newlines, active)
+            active = _IMPORT_RE.sub(_blank_keep_newlines, active)
+            masked = _STRUCT_RE.sub(_blank, active)
             masked = _HREF_RE.sub(_blank, masked)
-        else:  # .md and friends: no comment grammar, mask nothing
-            masked = self.raw
-        self.masked = masked
-        if is_tex:
-            # Dimensions are recognised while their control words are still
-            # intact, then the remaining control words are blanked so a number
-            # glued to one (\pm0.99) is not hidden behind it.
-            scan_masked = _RELATIVE_LEN_RE.sub(_blank, masked)
-            scan_masked = _DIM_RE.sub(_blank, scan_masked)
+            # Locate the option lists before structural masking hides commands
+            # like \begin{axis}, which identify the bracketed arguments.
+            layout_masked = _LAYOUT_OPTIONS_RE.sub(_mask_layout_options, active)
+            scan_masked = masked
+            if layout_masked != active:
+                scan_masked = _HREF_RE.sub(_blank, _STRUCT_RE.sub(_blank, layout_masked))
+            # Read lengths before blanking control words that identify them.
+            scan_masked = _RELATIVE_LEN_RE.sub(_blank_keep_newlines, scan_masked)
             scan_masked = _UNIT_RE.sub(_blank_keep_newlines, scan_masked)
             scan_masked = _CONTROL_WORD_RE.sub(_blank, scan_masked)
-        else:
+        else:  # .md and friends: no comment grammar, mask nothing
+            masked = self.raw
             scan_masked = masked
+        self.masked = masked
         self.scan_masked = scan_masked
         self._newlines = [m.start() for m in re.finditer("\n", self.raw)]
 
     def line_of(self, pos: int) -> int:
         return bisect.bisect_right(self._newlines, pos - 1) + 1
 
+    def location(self, pos: int) -> tuple[int, int]:
+        """One-based line and character column in the original source."""
+        line = self.line_of(pos)
+        previous = self._newlines[line - 2] if line > 1 else -1
+        return line, pos - previous
+
     def snippet(self, start: int, end: int, radius: int = 40) -> str:
         lo, hi = max(0, start - radius), min(len(self.raw), end + radius)
         return " ".join(self.raw[lo:hi].split())
+
+    @cached_property
+    def _scan_tokens(self) -> list[re.Match[str]]:
+        return list(NUMBER_RE.finditer(self.scan_masked))
+
+    @cached_property
+    def _anchor_tokens(self) -> list[re.Match[str]]:
+        return list(NUMBER_RE.finditer(self.masked))
+
+    def number_tokens(self, start: int, end: int) -> Iterator[re.Match[str]]:
+        """Yield whole tokens intersecting the given half-open range."""
+        if start >= end:
+            return
+        tokens = self._scan_tokens
+        first = bisect.bisect_right(tokens, start, key=re.Match.end)
+        for index in range(first, len(tokens)):
+            token = tokens[index]
+            if token.start() >= end:
+                break
+            yield token
 
     def token_at(self, start: int) -> re.Match[str] | None:
         """The complete number token covering ``start``, if any.
@@ -252,15 +327,15 @@ class Document:
         (``\\pm0.51``) is still recognised as a whole token; on ``masked`` the
         preceding letters would suppress it and the guard would pass anything.
         """
-        window = max(0, start - 32)
+        token = next(self.number_tokens(start, start + 1), None)
+        if token is not None or self.masked is self.scan_masked:
+            return token
         # scan_masked first, so a number glued to a control word is seen whole.
         # If that view blanked the position (a dimension, say), fall back to
         # `masked` rather than returning None: an unguarded capture there would
         # be free to take half a number.
-        for view in (self.scan_masked, self.masked):
-            for m in NUMBER_RE.finditer(view, window):
-                if m.start() <= start < m.end():
-                    return m
-                if m.start() > start:
-                    break
+        tokens = self._anchor_tokens
+        index = bisect.bisect_right(tokens, start, key=re.Match.end)
+        if index < len(tokens) and tokens[index].start() <= start:
+            return tokens[index]
         return None

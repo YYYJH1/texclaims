@@ -322,6 +322,17 @@ def test_near_always_reports_group_one(tmp_path):
     assert [hit.group for hit in match.numbers] == [1]
 
 
+def test_repeated_near_contexts_respect_each_paragraph(tmp_path):
+    doc = _doc(tmp_path, "Mean 1. Mean 2.\n\nMean 3.\n\nMean 4.\n")
+    anchor = Anchor(kind="near", context="Mean")
+    matches = find_anchor_matches(anchor, doc, [], "claim")
+    assert [m.numbers[0].text for m in matches] == ["1", "2", "3", "4"]
+
+    second = Anchor(kind="near", context="Mean", occurrence=2)
+    with pytest.raises(LedgerError, match="line 1.*holds 1 number token"):
+        find_anchor_matches(second, doc, [], "claim")
+
+
 def test_near_with_a_non_default_group_key_is_a_config_error(project):
     path = _ledger(
         project, _NEAR_TEX,
