@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-16
+
 ### Added
 
 - `check` and `scan` report source columns in JSON and with `--columns`.
@@ -44,5 +46,6 @@
 Initial release with ledger schema v1, JSON and CSV sources, and the
 `init`, `check`, `scan`, and `generate` commands.
 
-[Unreleased]: https://github.com/YYYJH1/texclaims/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/YYYJH1/texclaims/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/YYYJH1/texclaims/releases/tag/v0.2.0
 [0.1.0]: https://github.com/YYYJH1/texclaims/releases/tag/v0.1.0
